@@ -121,3 +121,17 @@ class RemoteClient:
         if response.status_code >= 300:
             raise Exception(response.json()["error"])
         return response.json()
+
+    def grid_condition_buy(self, security, up_percent, down_percent, buy_amount, sell_amount):
+        params = {
+            "security": security,
+            "up_percent": up_percent,
+            "down_percent": down_percent,
+            "buy_amount": buy_amount,
+            "sell_amount": sell_amount,
+        }
+
+        response = self._s.post(self._api + "/grid_condition_buy", json=params)
+        if response.status_code >= 300:
+            raise Exception(response.json()["error"])
+        return response.json()

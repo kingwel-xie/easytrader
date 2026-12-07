@@ -166,6 +166,23 @@ def post_cancel_entrust():
     return jsonify(res), 201
 
 
+@app.route("/grid_condition_buy", methods=["POST"])
+@error_handle
+def post_grid_condition_buy():
+    json_data = request.get_json(force=True) or {}
+    user = global_store["user"]
+    params = {
+        "security": json_data["security"],
+        "up_percent": json_data["up_percent"],
+        "down_percent": json_data["down_percent"],
+        "buy_amount": json_data["buy_amount"],
+        "sell_amount": json_data["sell_amount"],
+    }
+    res = user.set_grid_condition_buy(**params)
+
+    return jsonify(res), 201
+
+
 @app.route("/exit", methods=["GET"])
 @error_handle
 def get_exit():
