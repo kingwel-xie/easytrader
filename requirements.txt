@@ -1,5 +1,6 @@
 easyutils==0.1.7
 Flask==2.3.2
+numpy==1.26.4
 pandas==2.0.3
 Pillow==10.0.0
 pytesseract==0.3.10
