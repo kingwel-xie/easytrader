@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 
+import time
+
 import pywinauto
 import pywinauto.clipboard
 from pywinauto import findwindows
@@ -27,27 +29,37 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         """
         self._editor_need_type_keys = False
 
+        logger.info("准备登录同花顺客户端: %s", exe_path)
+        started = time.time()
         try:
             self._app = pywinauto.Application().connect(
                 path=self._run_exe_path(exe_path), timeout=1
             )
+            logger.info("客户端已在运行，直接连接（%.1fs）", time.time() - started)
         # pylint: disable=broad-except
         except Exception:
+            logger.info("客户端未运行，启动交易软件...")
             self._app = pywinauto.Application().start(exe_path)
 
-            # wait login window ready
+            # wait login window ready：设置上限，避免窗口起不来时无限忙等
+            logger.info("等待登录窗口就绪...")
+            deadline = time.time() + 120
             while True:
                 try:
                     self._app.top_window().Edit1.wait("ready")
                     break
                 except RuntimeError:
-                    pass
+                    if time.time() > deadline:
+                        raise TimeoutError("等待同花顺登录窗口超时（120 秒）")
+                    time.sleep(0.2)
+            logger.info("输入账号密码并提交登录")
             self._app.top_window().Edit1.set_focus()
             self._app.top_window().Edit1.type_keys(user)
             self._app.top_window().Edit2.type_keys(password)
 
             self._app.top_window().button0.click()
 
+            logger.info("等待交易主窗口...")
             self._app = pywinauto.Application().connect(
                 path=self._run_exe_path(exe_path), timeout=10
             )
@@ -59,6 +71,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         self._close_prompt_windows(watch_seconds=6)
         # 弹窗关闭后主窗口应恢复可用
         self._main.wait("ready", timeout=10)
+        logger.info("登录完成，耗时 %.1fs", time.time() - started)
 
     @property
     def balance(self):
