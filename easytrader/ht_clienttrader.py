@@ -499,6 +499,35 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         el, _, _ = self._lct_find_edit_by_label(win, "证券代码", exact=False)
         return el
 
+    def _lct_enter_code(self, win, code_el, security, attempts=2, timeout=8):
+        """填入证券代码并回车确认生效。
+
+        偶尔行情没及时刷新（页面只有代码没有名称、基准价仍为空），第一次会白等
+        timeout 秒；这里清空重输再试一次，比直接报错稳妥。
+        """
+        from pywinauto.keyboard import send_keys
+        code = str(security).strip()
+        for i in range(attempts):
+            if i:
+                logger.warning("证券代码 %s 未生效，清空后重新输入（第 %d 次）", code, i + 1)
+                self._lct_invalidate()
+                code_el = self._lct_find_code_edit(win) or code_el
+                try:
+                    self._lct_set_edit_value(code_el, "")
+                    time.sleep(0.1)
+                except Exception:
+                    pass
+            code_el.click_input()
+            time.sleep(0.1)
+            self._lct_set_edit_value(code_el, code)
+            time.sleep(0.1)
+            send_keys("{ENTER}")
+            self._lct_invalidate()
+            time.sleep(0.3)
+            if self._lct_wait_code_ready(win, code, timeout=timeout):
+                return True
+        return False
+
     def _lct_wait_code_edit(self, win, timeout=8):
         deadline = time.time() + timeout
         while True:
@@ -717,14 +746,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
             raise RuntimeError("未找到证券代码输入框（输入框：{}；可见元素：{}）".format(
                 " / ".join(edits), " / ".join(texts)))
         logger.info("已定位证券代码输入框 (%.1fs)", time.time() - started)
-        code_el.click_input()
-        time.sleep(0.1)
-        self._lct_set_edit_value(code_el, security)
-        from pywinauto.keyboard import send_keys
-        send_keys("{ENTER}")
-        self._lct_invalidate()
-        time.sleep(0.3)
-        if not self._lct_wait_code_ready(win, security, timeout=8):
+        if not self._lct_enter_code(win, code_el, security):
             raise RuntimeError("证券代码 {} 未生效，请确认代码正确且客户端已加载行情".format(security))
 
         if not self._lct_quantity_mode(win):
