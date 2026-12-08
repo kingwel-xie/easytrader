@@ -1,10 +1,10 @@
 @echo off
 rem Start easytrader server with the project's venv.
-rem venv 不进版本库，首次使用需先创建并安装依赖：
+rem The venv is not tracked by git; create it once with:
 rem   python -m venv venv
 rem   venv\Scripts\python.exe -m pip install -r requirements.txt
 rem   venv\Scripts\python.exe -m pip install -e .
-rem 注意 numpy 必须 <2（pandas 2.0.3 与 numpy 2.x 不兼容）。
+rem Note: numpy must be <2 (pandas 2.0.3 is incompatible with numpy 2.x).
 setlocal
 cd /d "%~dp0"
 
