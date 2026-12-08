@@ -532,25 +532,32 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         _, win = self._lct_window(timeout=10)
         self._lct_focus(win)
 
-        navigated = False
-        for name in ("条件单买入", "条件单交易", "条件单"):
-            if self._lct_click_nav(win, name, timeout=2.5):
-                navigated = True
-                logger.info("点击条件单入口: %s (%.1fs)", name, time.time() - started)
-                break
+        # 页面已经停在条件单买入时无需再导航
+        code_el = self._lct_wait_code_edit(win, timeout=1.5)
+        navigated = code_el is not None
+        if navigated:
+            logger.info("条件单页面已打开 (%.1fs)", time.time() - started)
+
         if not navigated:
-            items = []
-            for depth, el, info, rect in self._lct_nodes(win):
-                if info.control_type in ("ListItem", "MenuItem", "TabItem"):
-                    n = (info.name or "").strip()
-                    if n:
-                        items.append(n)
-            raise RuntimeError("未找到条件单入口（当前可见菜单：{}）".format(" / ".join(items[:20])))
+            for name in ("条件单买入", "条件单交易", "条件单"):
+                if self._lct_click_nav(win, name, timeout=2.5):
+                    navigated = True
+                    logger.info("点击条件单入口: %s (%.1fs)", name, time.time() - started)
+                    break
+            if not navigated:
+                items = []
+                for depth, el, info, rect in self._lct_nodes(win):
+                    if info.control_type in ("ListItem", "MenuItem", "TabItem"):
+                        n = (info.name or "").strip()
+                        if n:
+                            items.append(n)
+                raise RuntimeError("未找到条件单入口（当前可见菜单：{}）".format(" / ".join(items[:20])))
 
         win = self._lct_ensure_top(win)
         logger.info("已滚动到页面顶部 (%.1fs)", time.time() - started)
 
-        code_el = self._lct_wait_code_edit(win, timeout=3)
+        if code_el is None:
+            code_el = self._lct_wait_code_edit(win, timeout=3)
         if code_el is None:
             # 有的版本是“条件单”首页再点“买入”子入口
             for sub in ("条件单买入", "买入"):
