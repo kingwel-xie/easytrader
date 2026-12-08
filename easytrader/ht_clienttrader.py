@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+import re
 import time
 
 import pywinauto
@@ -131,6 +132,14 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
                 win.restore()
         except Exception:
             pass
+        # 网格表单较长，非最大化时下方字段会被裁掉（滚动与下拉都不可靠），
+        # 统一先最大化，保持与已验证流程一致的布局。
+        try:
+            if not win.is_maximized():
+                win.maximize()
+                time.sleep(0.6)
+        except Exception:
+            pass
         try:
             win.set_focus()
         except Exception:
@@ -184,7 +193,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
     def _lct_find(self, win, name=None, control_type=None, predicate=None):
         types = (control_type,) if control_type else ("Edit", "Button", "Text", "ListItem", "TabItem")
         for _, el, info, rect in self._lct_elements(win, types):
-            if name is not None and info.name != name:
+            if name is not None and (info.name or "").strip() != str(name).strip():
                 continue
             if control_type and info.control_type != control_type:
                 continue
@@ -197,7 +206,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         types = (control_type,) if control_type else ("Edit", "Button", "Text", "ListItem", "TabItem")
         res = []
         for _, el, info, rect in self._lct_elements(win, types):
-            if name is not None and info.name != name:
+            if name is not None and (info.name or "").strip() != str(name).strip():
                 continue
             if control_type and info.control_type != control_type:
                 continue
@@ -209,17 +218,95 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
     def _lct_visible(self, rect):
         return rect is not None and not (rect.left == 0 and rect.top == 0 and rect.right == 0)
 
-    def _lct_pick(self, win, name, control_type, timeout=5.0, interval=0.25):
-        """轮询等待某个控件出现（代替固定 sleep）。"""
+    def _lct_in_viewport(self, win, rect, min_size=8):
+        """元素必须有真实尺寸且完整落在窗口可视区域内。
+
+        CEF 里滚出视口的元素 UIA 矩形是 (0,0,0,0)，直接点击会点到屏幕
+        左上角（等于没点），所以点击/确认类操作必须走这套判断。
+        """
+        if rect is None:
+            return False
+        if rect.right - rect.left < min_size or rect.bottom - rect.top < min_size:
+            return False
+        try:
+            wr = win.rectangle()
+        except Exception:
+            return True
+        return (rect.left >= wr.left and rect.right <= wr.right
+                and rect.top >= wr.top and rect.bottom <= wr.bottom)
+
+    def _lct_find_in_viewport(self, win, name, control_types=("Text", "Button")):
+        for depth, el, info, rect in self._lct_elements(win, control_types):
+            if info.control_type not in control_types:
+                continue
+            if (info.name or "").strip() != str(name).strip():
+                continue
+            if not self._lct_in_viewport(win, rect):
+                continue
+            return el, rect
+        return None, None
+
+    def _lct_click_rect(self, el, rect):
+        """按矩形中心用鼠标点击。
+
+        CEF 元素的 click_input 有时并不会真正点下去（UIA 侧没有可点击
+        区域），这里统一用屏幕坐标点击，失败再退回 click_input。
+        """
+        coords = (int((rect.left + rect.right) / 2), int((rect.top + rect.bottom) / 2))
+        try:
+            pywinauto.mouse.click(coords=coords)
+        except Exception:
+            el.click_input()
+        time.sleep(0.8)
+        self._lct_invalidate()
+
+    def _lct_click_effect(self, win, name, timeout=2.5):
+        """判断点击是否有反应：出现弹窗按钮，或按钮本身消失（页面已跳转）。"""
         deadline = time.time() + timeout
         while True:
-            el, info, rect = self._lct_find(win, name=name, control_type=control_type)
-            if el is not None:
-                return el, info, rect
-            if time.time() >= deadline:
-                return None, None, None
-            time.sleep(interval)
             self._lct_invalidate()
+            for depth, el, info, rect in self._lct_elements(win, ("Button",)):
+                if info.control_type == "Button" and self._lct_in_viewport(win, rect):
+                    return True
+            el, rect = self._lct_find_in_viewport(win, name)
+            if el is None:
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.3)
+
+    def _lct_click_submit(self, win, name="提交条件单", timeout=25.0):
+        """滚动到“提交条件单”并点击。
+
+        表单比窗口高，按钮初始在视口外（矩形为 0），必须先滚动到真实可见
+        再点击，否则等于点在屏幕左上角。点击前重新激活窗口——窗口失焦时
+        第一次点击只会把窗口激活，不会传给页面。
+        """
+        deadline = time.time() + timeout
+        for notches, rounds in ((2, 8), (-2, 10)):
+            for _ in range(rounds):
+                el, rect = self._lct_find_in_viewport(win, name)
+                if el is not None:
+                    for _ in range(3):
+                        try:
+                            win.set_focus()
+                        except Exception:
+                            pass
+                        self._lct_click_rect(el, rect)
+                        logger.info("点击“%s” (%d,%d)", name, rect.left, rect.top)
+                        if self._lct_click_effect(win, name):
+                            return True
+                        logger.warning("点击“%s”后页面无反应，重试", name)
+                        el, rect = self._lct_find_in_viewport(win, name)
+                        if el is None:
+                            return True
+                    return False
+                if time.time() >= deadline:
+                    break
+                self._lct_scroll(win, notches=notches)
+            if time.time() >= deadline:
+                break
+        return False
 
     def _lct_nav_candidates(self, win, name, allow_contains=True):
         """按优先级给出菜单候选项：精确名 → 子节点名 → 名称包含。"""
@@ -227,14 +314,14 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         for depth, el, info, rect in self._lct_elements(win, ("ListItem", "MenuItem", "TabItem", "Text", "Button")):
             if info.control_type not in ("ListItem", "MenuItem", "TabItem", "Text", "Button"):
                 continue
-            n = info.name or ""
+            n = (info.name or "").strip()
             if info.control_type in ("ListItem", "MenuItem", "TabItem"):
                 if n == name:
                     exact.append((0, depth, el))
                     continue
                 try:
                     for c in el.children():
-                        if c.element_info.name == name:
+                        if (c.element_info.name or "").strip() == name:
                             child.append((1, depth, el))
                             break
                 except Exception:
@@ -268,43 +355,93 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
             time.sleep(0.3)
             self._lct_invalidate()
 
-    def _lct_find_edit_by_label(self, win, label, exact=True, occurrence=0):
-        """按标签定位同一行右侧的输入框：只遍历节点列表一次。"""
-        nodes = self._lct_elements(win, ("Text", "Edit"))
-        labels = []
-        for depth, el, info, rect in nodes:
+    def _lct_click_menu(self, win, name, timeout=4.0):
+        """只点左侧菜单项（MenuItem），避免误点列表里的同名文本。"""
+        deadline = time.time() + timeout
+        while True:
+            for depth, el, info, rect in self._lct_elements(win, ("MenuItem",)):
+                if (info.name or "").strip() != name:
+                    continue
+                if not self._lct_visible(rect):
+                    continue
+                try:
+                    el.click_input()
+                except Exception:
+                    try:
+                        el.invoke()
+                    except Exception:
+                        pass
+                else:
+                    time.sleep(0.6)
+                    self._lct_invalidate()
+                    return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.3)
+            self._lct_invalidate()
+
+    def _lct_on_grid_page(self, win):
+        """判断当前是否已经停在网格条件单表单页。
+
+        注意不能靠“证券代码输入框”判断：我的条件单页面的搜索框也叫
+        “请输入证券代码或拼音简称”，会误判成已打开网格页。
+        """
+        for depth, el, info, rect in self._lct_elements(win, ("Text",)):
             if info.control_type != "Text":
                 continue
-            name = info.name or ""
-            ok = (name == label) if exact else name.startswith(label)
-            if not ok:
+            if (info.name or "").strip() not in ("每笔买入数量", "每笔卖出数量", "初始基准价"):
                 continue
-            if not self._lct_visible(rect):
-                continue
-            labels.append((rect.top, rect.left, rect))
-        labels.sort()
-        if len(labels) <= occurrence:
-            return None, None, None
-        lr = labels[occurrence][2]
+            if self._lct_visible(rect):
+                return True
+        return False
 
-        best = None
+    def _lct_find_edit_by_label(self, win, label, exact=True, occurrence=0):
+        """按标签定位同一行右侧的输入框：只遍历节点列表一次。
+
+        同名文本在页面上可能有多处（右侧“参数解释”面板里也有“初始基准价”
+        这类标题），所以按位置从上到下依次尝试，取第一个右侧确实存在
+        输入框的标签，而不是盲目取最上面那个。
+        """
+        nodes = self._lct_elements(win, ("Text", "Edit"))
+        labels = []
+        edits = []
         for depth, el, info, rect in nodes:
-            if info.control_type != "Edit":
-                continue
             if not self._lct_visible(rect):
                 continue
-            if rect.bottom <= lr.top - 2 or rect.top >= lr.bottom + 10:
-                continue
-            if rect.left < lr.left - 5:
-                continue
-            score = (abs((rect.top + rect.bottom) / 2 - (lr.top + lr.bottom) / 2), rect.left)
-            if best is None or score < best[0]:
-                best = (score, el, info, rect)
-        if best is None:
-            return None, None, None
-        return best[1], best[2], best[3]
+            if info.control_type == "Text":
+                name = (info.name or "").strip()
+                ok = (name == label) if exact else name.startswith(label)
+                if ok:
+                    labels.append((rect.top, rect.left, rect))
+            elif info.control_type == "Edit":
+                edits.append((el, info, rect))
+        labels.sort()
+        for _, _, lr in labels[occurrence:]:
+            best = None
+            for el, info, rect in edits:
+                if rect.bottom <= lr.top - 2 or rect.top >= lr.bottom + 10:
+                    continue
+                if rect.left < lr.left - 5:
+                    continue
+                score = (abs((rect.top + rect.bottom) / 2 - (lr.top + lr.bottom) / 2), rect.left)
+                if best is None or score < best[0]:
+                    best = (score, el, info, rect)
+            if best is not None:
+                return best[1], best[2], best[3]
+        return None, None, None
 
-    def _lct_scroll(self, win, notches=-4, coords=(250, 700)):
+    def _lct_scroll(self, win, notches=-4, coords=None):
+        # 坐标必须相对当前窗口计算：窗口可能未最大化或被移动，
+        # 固定屏幕坐标会滚到别的程序上去。
+        if coords is None:
+            try:
+                r = win.rectangle()
+                coords = (
+                    int(r.left + (r.right - r.left) * 0.164),
+                    int(r.top + (r.bottom - r.top) * 0.55),
+                )
+            except Exception:
+                coords = (250, 700)
         pywinauto.mouse.scroll(coords=coords, wheel_dist=notches)
         time.sleep(0.45)
         self._lct_invalidate()
@@ -393,48 +530,65 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         time.sleep(0.1)
         return True
 
-    def _lct_click_text(self, win, name, exact=True, visible_only=True):
-        items = []
-        for depth, el, info, rect in self._lct_elements(win, ("Text",)):
-            if info.control_type != "Text":
-                continue
-            n = info.name or ""
-            ok = (n == name) if exact else (name in n)
-            if not ok:
-                continue
-            if visible_only and not self._lct_visible(rect):
-                continue
-            items.append((rect.top, rect.left, el))
-        if not items:
-            return False
-        items.sort()
-        items[0][2].click_input()
-        time.sleep(0.4)
-        self._lct_invalidate()
-        return True
+    def _lct_click_text(self, win, name, exact=True, visible_only=True, timeout=0.0):
+        deadline = time.time() + timeout
+        while True:
+            items = []
+            for depth, el, info, rect in self._lct_elements(win, ("Text",)):
+                if info.control_type != "Text":
+                    continue
+                n = (info.name or "").strip()
+                ok = (n == name.strip()) if exact else (name in n)
+                if not ok:
+                    continue
+                if visible_only and not self._lct_visible(rect):
+                    continue
+                items.append((rect.top, rect.left, el))
+            if items:
+                items.sort()
+                items[0][2].click_input()
+                time.sleep(0.4)
+                self._lct_invalidate()
+                return True
+            if time.time() >= deadline:
+                return False
+            # 页面重渲染后元素会短暂缺失，稍等再找
+            time.sleep(0.3)
+            self._lct_invalidate()
 
-    def _lct_select_price(self, win, row_label, target_name):
-        """选择买入/卖出价格类型（左侧下拉），如“即时现价”。"""
-        lr = None
+    def _lct_quantity_mode(self, win):
+        """每笔数量后缀为“手”说明处于委托数量模式（金额模式是“元”）。"""
         for depth, el, info, rect in self._lct_elements(win, ("Text",)):
-            if info.control_type != "Text" or info.name != row_label:
+            if (info.name or "").strip() == "手" and self._lct_visible(rect):
+                return True
+        return False
+
+    _LCT_PRICE_VALUES = ("即时现价", "即时卖一价", "即时卖二价", "即时卖三价",
+                         "即时买一价", "即时买二价", "即时买三价")
+
+    def _lct_read_price(self, win, row_label):
+        """读取价格行显示的选项名（只用于日志核对，不改页面）。
+
+        表单里价格是纯 CEF 文本（没有 ComboBox 控件），当前值显示在标签右侧，
+        所以按行高 + 右侧位置定位，避免误读另一行。
+        """
+        lr = None
+        for depth, el, info, rect in self._lct_elements(win, ("Text", "ListItem")):
+            if info.control_type != "Text" or (info.name or "").strip() != row_label:
                 continue
             if not self._lct_visible(rect):
                 continue
             lr = rect
             break
         if lr is None:
-            logger.warning("未找到价格行标签: %s", row_label)
-            return False
+            return None
 
         current = None
         for depth, el, info, rect in self._lct_elements(win, ("Text", "ListItem")):
             if info.control_type != "Text":
                 continue
-            name = info.name or ""
-            if not name or name in ("限价委托", "市价委托"):
-                continue
-            if ("即时" not in name and "现价" not in name):
+            name = (info.name or "").strip()
+            if name not in self._LCT_PRICE_VALUES:
                 continue
             if not self._lct_visible(rect):
                 continue
@@ -443,67 +597,36 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
             if rect.left <= lr.right:
                 continue
             if current is None or rect.left < current[0]:
-                current = (rect.left, el, name, rect)
-        if current is None:
-            logger.warning("未找到价格下拉当前值: %s", row_label)
-            return False
-        if current[2] == target_name:
-            return True
-
-        current[1].click_input()
-        time.sleep(0.4)
-        self._lct_invalidate()
-
-        candidates = []
-        for depth, el, info, rect in self._lct_elements(win, ("Text", "ListItem")):
-            if info.control_type not in ("Text", "ListItem"):
-                continue
-            if (info.name or "") != target_name:
-                continue
-            if not self._lct_visible(rect):
-                continue
-            if abs(rect.top - current[3].top) <= 5 and abs(rect.left - current[3].left) <= 5:
-                continue
-            candidates.append((0 if info.control_type == "ListItem" else 1, rect.top, el))
-        if candidates:
-            candidates.sort()
-            try:
-                candidates[0][2].click_input()
-            except Exception:
-                candidates[0][2].parent().click_input()
-            time.sleep(0.4)
-            self._lct_invalidate()
-            return True
-
-        logger.warning("未找到价格选项: %s -> %s", row_label, target_name)
-        try:
-            pywinauto.mouse.click(coords=(400, 400))
-            self._lct_invalidate()
-        except Exception:
-            pass
-        return False
+                current = (rect.left, name)
+        return current[1] if current is not None else None
 
     def _lct_ensure_top(self, win):
         for _ in range(2):
             self._lct_scroll(win, notches=10)
         return win
 
-    def _lct_wait_code_ready(self, win, timeout=6):
+    def _lct_wait_code_ready(self, win, security, timeout=8):
+        """等代码生效：页面出现“代码 名称”，或初始基准价已按最新价填充。"""
+        code = str(security).strip()
         deadline = time.time() + timeout
         while True:
-            for depth, el, info, rect in self._lct_elements(win, ("Edit",)):
-                if info.control_type != "Edit":
-                    continue
-                if not self._lct_visible(rect):
-                    continue
-                if info.name == "证券名称":
+            self._lct_invalidate()
+            for depth, el, info, rect in self._lct_elements(win, ("Text", "Edit")):
+                if info.control_type == "Text":
+                    name = (info.name or "").strip()
+                    if len(name) > len(code) and name.startswith(code):
+                        return True
+                elif info.control_type == "Edit":
+                    if not self._lct_visible(rect):
+                        continue
+                    if (info.name or "").strip() != "初始基准价":
+                        continue
                     v = self._lct_read_edit(el)
                     if v and v not in ("", "0", "--"):
                         return True
             if time.time() >= deadline:
                 return False
-            time.sleep(0.25)
-            self._lct_invalidate()
+            time.sleep(0.3)
 
     def set_grid_condition_buy(
         self,
@@ -523,7 +646,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         约束（当前版本）：
         - step_mode 固定为按百分比
         - 委托方式固定为普通
-        - 买卖价格固定为即时现价
+        - 买卖价格沿用客户端默认值
         - 截止时间固定为 1 年
         - 高级设置默认关闭
         """
@@ -551,40 +674,31 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         _, win = self._lct_window(timeout=10)
         self._lct_focus(win)
 
-        # 页面已经停在条件单买入时无需再导航
-        code_el = self._lct_wait_code_edit(win, timeout=1.5)
-        navigated = code_el is not None
-        if navigated:
-            logger.info("条件单页面已打开 (%.1fs)", time.time() - started)
-
-        if not navigated:
-            for name in ("条件单买入", "条件单交易", "条件单"):
-                if self._lct_click_nav(win, name, timeout=2.5):
-                    navigated = True
-                    logger.info("点击条件单入口: %s (%.1fs)", name, time.time() - started)
-                    break
-            if not navigated:
-                items = []
-                for depth, el, info, rect in self._lct_nodes(win):
-                    if info.control_type in ("ListItem", "MenuItem", "TabItem"):
+        # 只有出现网格表单字段时才认为“已在网格页”，否则按引导路径导航
+        code_el = None
+        if self._lct_on_grid_page(win):
+            logger.info("网格条件单页面已打开 (%.1fs)", time.time() - started)
+            win = self._lct_ensure_top(win)
+            code_el = self._lct_wait_code_edit(win, timeout=3)
+        else:
+            for name in ("智能条件单", "买入条件单"):
+                if not self._lct_click_nav(win, name, timeout=4.0):
+                    self._lct_invalidate()
+                    items = []
+                    for depth, el, info, rect in self._lct_nodes(win):
                         n = (info.name or "").strip()
                         if n:
                             items.append(n)
-                raise RuntimeError("未找到条件单入口（当前可见菜单：{}）".format(" / ".join(items[:20])))
+                    raise RuntimeError("未找到导航项：{}（当前可见菜单：{}）".format(
+                        name, " / ".join(items[:20])))
+                logger.info("点击导航项: %s (%.1fs)", name, time.time() - started)
+            if not self._lct_click_menu(win, "网格交易"):
+                if not self._lct_click_nav(win, "网格交易", timeout=3.0):
+                    raise RuntimeError("未找到导航项：网格交易")
+            logger.info("已进入网格条件单页面 (%.1fs)", time.time() - started)
+            win = self._lct_ensure_top(win)
+            code_el = self._lct_wait_code_edit(win, timeout=6)
 
-        win = self._lct_ensure_top(win)
-        logger.info("已滚动到页面顶部 (%.1fs)", time.time() - started)
-
-        if code_el is None:
-            code_el = self._lct_wait_code_edit(win, timeout=3)
-        if code_el is None:
-            # 有的版本是“条件单”首页再点“买入”子入口
-            for sub in ("条件单买入", "买入"):
-                if self._lct_click_nav(win, sub, timeout=1.5, allow_contains=False):
-                    logger.info("点击二级入口: %s (%.1fs)", sub, time.time() - started)
-                    code_el = self._lct_wait_code_edit(win, timeout=6)
-                    if code_el is not None:
-                        break
         if code_el is None:
             edits, texts = self._lct_snapshot_names(win)
             raise RuntimeError("未找到证券代码输入框（输入框：{}；可见元素：{}）".format(
@@ -596,18 +710,19 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         from pywinauto.keyboard import send_keys
         send_keys("{ENTER}")
         self._lct_invalidate()
-        time.sleep(0.8)
-        self._lct_wait_code_ready(win, timeout=6)
+        time.sleep(0.6)
+        if not self._lct_wait_code_ready(win, security, timeout=8):
+            raise RuntimeError("证券代码 {} 未生效，请确认代码正确且客户端已加载行情".format(security))
         self._lct_invalidate()
 
-        if not self._lct_click_text(win, "委托数量"):
-            logger.warning("未找到“委托数量”切换项，继续按当前模式")
-        if not self._lct_click_text(win, "按百分比"):
-            logger.warning("未找到“按百分比”选项，继续按当前模式")
-
-        # 固定：买入/卖出价格 = 即时现价
-        self._lct_select_price(win, "买入价格", "即时现价")
-        self._lct_select_price(win, "卖出价格", "即时现价")
+        if not self._lct_quantity_mode(win):
+            self._lct_click_text(win, "委托数量", timeout=2.5)
+            time.sleep(0.3)
+            self._lct_invalidate()
+            if not self._lct_quantity_mode(win):
+                raise RuntimeError("未能切换到“委托数量”模式")
+        if not self._lct_click_text(win, "按百分比", timeout=2.5):
+            logger.warning("未找到“按百分比”选项，按当前模式继续")
 
         if base_price is not None and str(base_price).strip() != "":
             if not self._lct_set_field(win, "初始基准价", base_price):
@@ -638,6 +753,37 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         if not self._lct_click_text(win, label):
             logger.warning("未找到截止时间快捷项 %s，尝试保留默认", label)
 
+        # 模式校验：按百分比模式下“每上涨至 X元卖出”应约等于 基准价*(1+up%)；
+        # 按差价模式下则为 基准价+up，用派生价兜底确认模式真的切过去了。
+        try:
+            base_v = None
+            base_el = self._lct_lookup_edit(win, "初始基准价", exact=True)
+            if base_el is not None:
+                base_v = float(self._lct_read_edit(base_el))
+            up_label = None
+            for depth, el, info, rect in self._lct_elements(win, ("Text",)):
+                n = (info.name or "").strip()
+                if n.startswith("每上涨至") and "元卖出" in n:
+                    up_label = n
+                    break
+            if base_v and up_label:
+                m = re.search(r"([0-9]+(?:\.[0-9]+)?)元", up_label)
+                if m:
+                    derived = float(m.group(1))
+                    expect = base_v * (1 + float(up_percent) / 100)
+                    if abs(derived - expect) > 0.02:
+                        raise RuntimeError(
+                            "步长模式校验失败：“按百分比”未生效（{}，期望约 {:.3f}）".format(up_label, expect))
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+
+        # 价格类型沿用客户端默认值（不点下拉，省时也避免误选），只记日志便于核对
+        logger.info("价格类型（客户端默认）: 买入=%s 卖出=%s",
+                    self._lct_read_price(win, "买入价格"),
+                    self._lct_read_price(win, "卖出价格"))
+
         summary = {"security": security, "step_mode": "percent", "qty_mode": "quantity",
                    "up_percent": str(up_percent), "down_percent": str(down_percent),
                    "buy_amount": str(int(buy_amount)), "sell_amount": str(int(sell_amount)),
@@ -650,96 +796,100 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
             return {"message": "dry_run", **summary}
 
         # 滚到底部提交
-        submit_el = None
-        submit_rect = None
-        for _ in range(3):
-            submit_el, _, submit_rect = self._lct_find(win, name="提交条件单", control_type="Text")
-            if submit_el is None:
-                submit_el, _, submit_rect = self._lct_find(win, name="提交条件单", control_type="Button")
-            if submit_el is not None:
-                break
-            self._lct_scroll(win, notches=-6)
-        if submit_el is None:
+        if not self._lct_click_submit(win, name="提交条件单"):
             raise RuntimeError("未找到“提交条件单”按钮，请检查页面是否已滚动到底部")
-        try:
-            submit_el.click_input()
-        except Exception:
-            try:
-                submit_el.invoke()
-            except Exception:
-                if submit_rect is not None:
-                    pywinauto.mouse.click(coords=(int((submit_rect.left + submit_rect.right) / 2),
-                                                   int((submit_rect.top + submit_rect.bottom) / 2)))
-                else:
-                    raise
-        time.sleep(1.0)
-        self._lct_invalidate()
 
-        # 审核/确认页：可能出现“确认提交”
-        confirm_el, _, _ = self._lct_pick(win, "确认提交", "Button", timeout=3)
-        if confirm_el is None:
-            confirm_el, _, _ = self._lct_find(win, name="确认提交", control_type="Text")
-        confirm_clicked = None
-        if confirm_el is not None:
-            try:
-                confirm_el.click_input()
-                confirm_clicked = "确认提交"
-                time.sleep(1.0)
-                self._lct_invalidate()
-            except Exception as exc:
-                logger.warning("点击确认提交失败: %s", exc)
-
-        dialog_result = self._lct_try_confirm_dialog(win)
-        result_text = self._lct_read_result_text(win)
-        logger.info("网格条件单提交完成，耗时 %.1fs", time.time() - started)
+        # 提交后可能是“审核页 → 确认提交”两段式，也可能直接弹提示框
+        dialogs, confirm_clicked = self._lct_handle_submit_result(win)
+        logger.info("网格条件单提交完成，耗时 %.1fs（确认页=%s 提示=%s）",
+                    time.time() - started, confirm_clicked, dialogs)
         return {"message": "submitted", "confirm_clicked": confirm_clicked,
-                "dialog": dialog_result, "result_text": result_text, **summary}
+                "result_text": dialogs, **summary}
 
-    def _lct_try_confirm_dialog(self, win, timeout=4):
-        deadline = time.time() + timeout
-        labels = ["确定", "确认提交", "确认", "是", "提交", "我知道了"]
-        while time.time() < deadline:
-            for name in labels:
-                for ctype in ("Button", "Text"):
-                    el, _, rect = self._lct_find(win, name=name, control_type=ctype)
-                    if el is None:
-                        continue
-                    try:
-                        if rect is not None and rect.top < 200:
-                            continue
-                    except Exception:
-                        pass
-                    try:
-                        el.click_input()
-                        logger.info("点击确认弹窗按钮: %s", name)
-                        time.sleep(0.6)
-                        self._lct_invalidate()
-                        return {"clicked": name}
-                    except Exception:
-                        pass
-            if time.time() >= deadline:
-                break
-            time.sleep(0.3)
-            self._lct_invalidate()
-        return {"clicked": None}
+    _LCT_DIALOG_BUTTONS = ("确定", "确认", "我知道了", "关闭")
+    _LCT_FAIL_WORDS = ("失败", "不可", "非法", "错误", "异常", "不能", "暂停", "不支持", "不足")
+    _LCT_OK_WORDS = ("成功", "已提交", "已受理", "已设置", "已生成", "已创建", "委托编号", "条件单编号")
 
-    def _lct_read_result_text(self, win):
+    def _lct_text_snapshot(self, win):
+        names = set()
+        for depth, el, info, rect in self._lct_elements(win, ("Text",)):
+            if info.control_type != "Text":
+                continue
+            n = (info.name or "").strip()
+            if n:
+                names.add(n)
+        return names
+
+    def _lct_dialog_texts(self, win, btn_rect, before):
+        """收集弹窗区域内的新文本。
+
+        整页做差集会被页面上不断刷新的公告列表污染，这里按“弹窗确定按钮”
+        的位置圈一个范围（弹窗位于按钮左上方），只取范围内的新增文本。
+        """
+        left = btn_rect.left - 520
+        top = btn_rect.top - 360
         texts = []
-        for depth, el, info, rect in self._lct_elements(win, ("Text", "Static")):
-            if info.control_type not in ("Text", "Static"):
+        for depth, el, info, rect in self._lct_elements(win, ("Text",)):
+            if info.control_type != "Text":
                 continue
             name = (info.name or "").strip()
-            if not name:
+            if not name or name in before:
                 continue
-            if not self._lct_visible(rect):
+            if rect.right < left or rect.left > btn_rect.right:
                 continue
-            if any(k in name for k in ("成功", "失败", "错误", "非法", "已提交", "委托编号")):
-                texts.append(name)
-        seen = set()
-        uniq = []
-        for t in texts:
-            if t in seen:
+            if rect.bottom < top or rect.top > btn_rect.bottom:
                 continue
-            seen.add(t)
-            uniq.append(t)
-        return uniq[:10]
+            texts.append(name)
+        return texts
+
+    def _lct_handle_submit_result(self, win, timeout=25.0):
+        """处理提交后的审核页与提示框，返回 (提示文本, 是否点过“确认提交”)。
+
+        条件单提交可能是两段式（审核页“确认提交” → 结果弹窗），也可能直接
+        弹“温馨提示”。弹窗里出现失败字样就抛错，既没有提示也没有确认页也
+        抛错，避免像以前那样无条件返回“已提交”。
+        """
+        before = self._lct_text_snapshot(win)
+        dialogs = []
+        confirm_clicked = None
+        deadline = time.time() + timeout
+        idle = 0.0
+        while time.time() < deadline:
+            self._lct_invalidate()
+            acted = False
+            for name in self._LCT_DIALOG_BUTTONS:
+                el, rect = self._lct_find_in_viewport(win, name, ("Button",))
+                if el is None:
+                    continue
+                dialogs.extend(self._lct_dialog_texts(win, rect, before))
+                before = self._lct_text_snapshot(win)
+                self._lct_click_rect(el, rect)
+                acted = True
+                break
+            if not acted and confirm_clicked is None:
+                el, rect = self._lct_find_in_viewport(win, "确认提交")
+                if el is not None:
+                    self._lct_click_rect(el, rect)
+                    confirm_clicked = "确认提交"
+                    acted = True
+            if acted:
+                idle = 0.0
+                continue
+            time.sleep(0.5)
+            idle += 0.5
+            if idle >= 3.0 and (dialogs or confirm_clicked):
+                break
+            if idle >= 8.0:
+                break
+
+        unique = []
+        for t in dialogs:
+            if t not in unique:
+                unique.append(t)
+        text = " ".join(unique)
+        if any(w in text for w in self._LCT_FAIL_WORDS):
+            raise RuntimeError("提交失败：{}".format(text))
+        if confirm_clicked is None and not any(w in text for w in self._LCT_OK_WORDS):
+            raise RuntimeError("提交结果不明确：{}".format(text or "（未检测到确认页或提示框，条件单可能未提交）"))
+        return unique, confirm_clicked
+
