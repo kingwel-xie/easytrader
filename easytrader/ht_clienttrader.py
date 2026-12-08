@@ -155,23 +155,33 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         """页面结构变化后让控件树缓存失效。"""
         self._lct_tree_cache = None
 
-    def _lct_elements(self, win, control_types):
-        """按控件类型向 UIA 查询可见元素（每种类型一次 FindAll），并缓存。
+    def _lct_tree_alive(self, win):
+        """控件树是否可用（有任意元素带真实矩形）。
 
-        逐节点遍历 Chromium webview 的 UIA 树非常慢（页面文本节点极多），
-        按类型查询由 UIA 侧过滤，速度快一个数量级。
+        CEF 窗口被遮挡或页面整页重绘时，所有元素的 UIA 矩形都是 (0,0,0,0)，
+        这时按可见性判断会把整页当成空页面，得先把窗口拉到前台再重扫。
         """
-        key = (id(win), tuple(control_types))
+        nodes = self._lct_elements(win)
+        return any(self._lct_visible(node[3]) for node in nodes)
+
+    def _lct_elements(self, win, control_types=None):
+        """返回当前窗口的控件快照，并按调用方要求的类型过滤。
+
+        CEF 页面里 descendants(control_type=X) 每查一种类型都要整树遍历一次
+        （0.4~1.1s），而一次全量 descendants() 约 0.9s、仅 200 多个节点，还能
+        覆盖所有类型。所以这里只取一份全量快照缓存起来，再在本地按 control_types
+        过滤，语义与逐类型查询一致。
+        """
+        key = id(win)
         cache = self._lct_tree_cache
         if cache is not None and cache[0] == key:
-            return cache[1]
-
-        result = []
-        for ct in control_types:
+            nodes = cache[1]
+        else:
             try:
-                els = win.descendants(control_type=ct)
+                els = win.descendants()
             except Exception:
                 els = []
+            nodes = []
             for el in els:
                 try:
                     info = el.element_info
@@ -181,10 +191,13 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
                     rect = el.rectangle()
                 except Exception:
                     rect = None
-                result.append((0, el, info, rect))
+                nodes.append((0, el, info, rect))
+            self._lct_tree_cache = (key, nodes)
 
-        self._lct_tree_cache = (key, result)
-        return result
+        if not control_types:
+            return nodes
+        allowed = set(control_types)
+        return [node for node in nodes if node[2].control_type in allowed]
 
     def _lct_nodes(self, win):
         """诊断用：菜单类元素。"""
@@ -281,10 +294,22 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         表单比窗口高，按钮初始在视口外（矩形为 0），必须先滚动到真实可见
         再点击，否则等于点在屏幕左上角。点击前重新激活窗口——窗口失焦时
         第一次点击只会把窗口激活，不会传给页面。
+
+        表单比窗口高，“提交条件单”在最底部，所以先向下滚；每滚一次都要重扫
+        一页控件（约 1s），向下找命中率最高，向上只是兜底。
         """
         deadline = time.time() + timeout
-        for notches, rounds in ((2, 8), (-2, 10)):
+        for notches, rounds in ((-6, 3), (3, 4)):
             for _ in range(rounds):
+                if not self._lct_tree_alive(win):
+                    logger.warning("控件树暂不可用（窗口可能被遮挡），先激活窗口")
+                    try:
+                        win.set_focus()
+                    except Exception:
+                        pass
+                    self._lct_invalidate()
+                    time.sleep(0.5)
+                    continue
                 el, rect = self._lct_find_in_viewport(win, name)
                 if el is not None:
                     for _ in range(3):
@@ -530,7 +555,13 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         time.sleep(0.1)
         return True
 
-    def _lct_click_text(self, win, name, exact=True, visible_only=True, timeout=0.0):
+    def _lct_click_text(self, win, name, exact=True, visible_only=True, timeout=0.0,
+                        invalidate=True):
+        """点击文本控件（CEF 里的“按钮”多是 Text）。
+
+        invalidate=False 用于点了也不会改变页面结构的情况（如截止时间快捷项），
+        省掉一次整树重扫。
+        """
         deadline = time.time() + timeout
         while True:
             items = []
@@ -548,7 +579,8 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
                 items.sort()
                 items[0][2].click_input()
                 time.sleep(0.4)
-                self._lct_invalidate()
+                if invalidate:
+                    self._lct_invalidate()
                 return True
             if time.time() >= deadline:
                 return False
@@ -557,50 +589,31 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
             self._lct_invalidate()
 
     def _lct_quantity_mode(self, win):
-        """每笔数量后缀为“手”说明处于委托数量模式（金额模式是“元”）。"""
+        """是否处于委托数量模式。
+
+        按标签判断而不是数量单位：可转债的单位是“张”，股票是“手”，
+        金额模式则是“元”，单位文字不可靠。数量模式的标签是“每笔买入数量”，
+        金额模式是“每笔买入金额”。
+        """
         for depth, el, info, rect in self._lct_elements(win, ("Text",)):
-            if (info.name or "").strip() == "手" and self._lct_visible(rect):
+            if info.control_type != "Text":
+                continue
+            if not (info.name or "").strip().startswith("每笔买入数量"):
+                continue
+            if self._lct_visible(rect):
                 return True
         return False
 
-    _LCT_PRICE_VALUES = ("即时现价", "即时卖一价", "即时卖二价", "即时卖三价",
-                         "即时买一价", "即时买二价", "即时买三价")
-
-    def _lct_read_price(self, win, row_label):
-        """读取价格行显示的选项名（只用于日志核对，不改页面）。
-
-        表单里价格是纯 CEF 文本（没有 ComboBox 控件），当前值显示在标签右侧，
-        所以按行高 + 右侧位置定位，避免误读另一行。
-        """
-        lr = None
-        for depth, el, info, rect in self._lct_elements(win, ("Text", "ListItem")):
-            if info.control_type != "Text" or (info.name or "").strip() != row_label:
-                continue
-            if not self._lct_visible(rect):
-                continue
-            lr = rect
-            break
-        if lr is None:
-            return None
-
-        current = None
-        for depth, el, info, rect in self._lct_elements(win, ("Text", "ListItem")):
+    def _lct_ensure_top(self, win):
+        """回到表单顶部；已经在顶部时不做无用的滚动（滚动比查询还慢）。"""
+        for depth, el, info, rect in self._lct_elements(win):
             if info.control_type != "Text":
                 continue
-            name = (info.name or "").strip()
-            if name not in self._LCT_PRICE_VALUES:
+            if (info.name or "").strip() != "选择股票":
                 continue
-            if not self._lct_visible(rect):
-                continue
-            if rect.bottom <= lr.top - 2 or rect.top >= lr.bottom + 10:
-                continue
-            if rect.left <= lr.right:
-                continue
-            if current is None or rect.left < current[0]:
-                current = (rect.left, name)
-        return current[1] if current is not None else None
-
-    def _lct_ensure_top(self, win):
+            if self._lct_visible(rect) and rect.top < 400:
+                return win
+            break
         for _ in range(2):
             self._lct_scroll(win, notches=10)
         return win
@@ -710,17 +723,18 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         from pywinauto.keyboard import send_keys
         send_keys("{ENTER}")
         self._lct_invalidate()
-        time.sleep(0.6)
+        time.sleep(0.3)
         if not self._lct_wait_code_ready(win, security, timeout=8):
             raise RuntimeError("证券代码 {} 未生效，请确认代码正确且客户端已加载行情".format(security))
-        self._lct_invalidate()
 
         if not self._lct_quantity_mode(win):
             self._lct_click_text(win, "委托数量", timeout=2.5)
             time.sleep(0.3)
             self._lct_invalidate()
             if not self._lct_quantity_mode(win):
-                raise RuntimeError("未能切换到“委托数量”模式")
+                edits, texts = self._lct_snapshot_names(win)
+                raise RuntimeError("未能切换到“委托数量”模式（输入框：{}）".format(
+                    " / ".join(edits) or "无"))
         if not self._lct_click_text(win, "按百分比", timeout=2.5):
             logger.warning("未找到“按百分比”选项，按当前模式继续")
 
@@ -750,7 +764,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
                 raise RuntimeError("未找到最小底仓输入框")
 
         label = deadline_map[int(deadline_days)]
-        if not self._lct_click_text(win, label):
+        if not self._lct_click_text(win, label, invalidate=False):
             logger.warning("未找到截止时间快捷项 %s，尝试保留默认", label)
 
         # 模式校验：按百分比模式下“每上涨至 X元卖出”应约等于 基准价*(1+up%)；
@@ -779,11 +793,6 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         except Exception:
             pass
 
-        # 价格类型沿用客户端默认值（不点下拉，省时也避免误选），只记日志便于核对
-        logger.info("价格类型（客户端默认）: 买入=%s 卖出=%s",
-                    self._lct_read_price(win, "买入价格"),
-                    self._lct_read_price(win, "卖出价格"))
-
         summary = {"security": security, "step_mode": "percent", "qty_mode": "quantity",
                    "up_percent": str(up_percent), "down_percent": str(down_percent),
                    "buy_amount": str(int(buy_amount)), "sell_amount": str(int(sell_amount)),
@@ -806,7 +815,9 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         return {"message": "submitted", "confirm_clicked": confirm_clicked,
                 "result_text": dialogs, **summary}
 
-    _LCT_DIALOG_BUTTONS = ("确定", "确认", "我知道了", "关闭")
+    # 提示框的按钮名：不含“确认”，避免和审核页的“确认提交”混淆。
+    # “前往查看”是提交成功结果框的按钮（点它会跳到条件单列表，作为最后兜底）。
+    _LCT_DIALOG_BUTTONS = ("确定", "我知道了", "关闭", "前往查看")
     _LCT_FAIL_WORDS = ("失败", "不可", "非法", "错误", "异常", "不能", "暂停", "不支持", "不足")
     _LCT_OK_WORDS = ("成功", "已提交", "已受理", "已设置", "已生成", "已创建", "委托编号", "条件单编号")
 
@@ -822,7 +833,6 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
 
     def _lct_dialog_texts(self, win, btn_rect, before):
         """收集弹窗区域内的新文本。
-
         整页做差集会被页面上不断刷新的公告列表污染，这里按“弹窗确定按钮”
         的位置圈一个范围（弹窗位于按钮左上方），只取范围内的新增文本。
         """
@@ -842,45 +852,153 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
             texts.append(name)
         return texts
 
+    def _lct_dialog_frame(self, win, btn_rect, before):
+        """按“新增文本 + 按钮”圈出提示框，返回其右上角坐标 (x, y)。
+
+        CEF 提示框右上角的 × 不在 UIA 树里（既不是 Button 也不是 Text），
+        只能按弹窗位置换算后点击，所以这里先算出弹窗的右上角。
+        """
+        left = btn_rect.left - 520
+        top = btn_rect.top - 360
+        rights = [btn_rect.right + 12]
+        tops = []
+        for depth, el, info, rect in self._lct_elements(win, ("Text",)):
+            if info.control_type != "Text":
+                continue
+            name = (info.name or "").strip()
+            if not name or name in before:
+                continue
+            if rect.right < left or rect.left > btn_rect.right:
+                continue
+            if rect.bottom < top or rect.top > btn_rect.bottom:
+                continue
+            tops.append(rect.top)
+        if not tops:
+            return None
+        return max(rights), min(tops) - 18
+
+    def _lct_find_dialog_button(self, win):
+        """找提示框的关闭按钮：优先原生 Button，其次弹窗区里的 CEF 文本按钮。"""
+        for name in self._LCT_DIALOG_BUTTONS:
+            el, rect = self._lct_find_in_viewport(win, name, ("Button",))
+            if el is not None:
+                return name, el, rect
+        for depth, el, info, rect in self._lct_elements(win, ("Text",)):
+            if info.control_type != "Text":
+                continue
+            name = (info.name or "").strip()
+            if name not in self._LCT_DIALOG_BUTTONS:
+                continue
+            if not self._lct_in_viewport(win, rect):
+                continue
+            # 提示框按钮在页面中部；顶部 250px 内是标题栏/筛选区，不在这里点
+            if rect.top < 250:
+                continue
+            return name, el, rect
+        return None, None, None
+
+    def _lct_texts_visible(self, win, texts):
+        wanted = set(texts)
+        if not wanted:
+            return False
+        for depth, el, info, rect in self._lct_elements(win, ("Text",)):
+            if info.control_type != "Text":
+                continue
+            if (info.name or "").strip() in wanted and self._lct_visible(rect):
+                return True
+        return False
+
+    def _lct_close_dialog(self, win, texts=(), frame=None, attempts=4):
+        """关闭残留提示框；返回点过的按钮名列表。
+
+        关闭顺序：先点右上角 ×（CEF 里它不在 UIA 树中，只能按弹窗位置点），
+        不行再按按钮名找（确定/关闭/前往查看）。texts 是已采集到的提示文本，
+        它们都消失就说明弹窗已关闭，不必再点，避免误点跳转后列表页里的按钮。
+        """
+        clicked = []
+        if frame is not None and texts:
+            right, top = frame
+            # 依次试几个可能的 × 位置，点完看提示文本是否消失
+            for dx, dy in ((-14, 14), (-22, 22), (-34, 14), (-14, 30)):
+                x, y = right + dx, top + dy
+                logger.info("点击提示框关闭按钮 (%d,%d)", x, y)
+                try:
+                    pywinauto.mouse.click(coords=(x, y))
+                except Exception:
+                    break
+                time.sleep(0.8)
+                self._lct_invalidate()
+                if not self._lct_texts_visible(win, texts):
+                    return ["关闭按钮"]
+            logger.warning("提示框右上角关闭按钮未生效，改用按钮名")
+
+        for _ in range(attempts):
+            if texts and not self._lct_texts_visible(win, texts):
+                break
+            if not self._lct_tree_alive(win):
+                try:
+                    win.set_focus()
+                except Exception:
+                    pass
+                self._lct_invalidate()
+                continue
+            name, el, rect = self._lct_find_dialog_button(win)
+            if el is None:
+                break
+            logger.info("关闭提示框: %s (%d,%d)", name, rect.left, rect.top)
+            self._lct_click_rect(el, rect)
+            clicked.append(name)
+        return clicked
+
     def _lct_handle_submit_result(self, win, timeout=25.0):
         """处理提交后的审核页与提示框，返回 (提示文本, 是否点过“确认提交”)。
 
         条件单提交可能是两段式（审核页“确认提交” → 结果弹窗），也可能直接
-        弹“温馨提示”。弹窗里出现失败字样就抛错，既没有提示也没有确认页也
-        抛错，避免像以前那样无条件返回“已提交”。
+        弹提示框。弹窗里出现失败字样就抛错，既没有提示也没有确认页也抛错，
+        避免像以前那样无条件返回“已提交”；无论结论如何都会把提示框关掉，
+        否则残留的遮罩会挡住后续操作。
         """
         before = self._lct_text_snapshot(win)
         dialogs = []
+        frame = None
         confirm_clicked = None
         deadline = time.time() + timeout
         idle = 0.0
         while time.time() < deadline:
             self._lct_invalidate()
-            acted = False
-            for name in self._LCT_DIALOG_BUTTONS:
-                el, rect = self._lct_find_in_viewport(win, name, ("Button",))
-                if el is None:
-                    continue
+            if not self._lct_tree_alive(win):
+                # 窗口被遮挡或页面整体重绘时整树矩形为 0，先激活再重试
+                logger.warning("控件树暂不可用（窗口可能被遮挡），重新激活后重试")
+                try:
+                    win.set_focus()
+                except Exception:
+                    pass
+                time.sleep(0.5)
+                continue
+            name, el, rect = self._lct_find_dialog_button(win)
+            if el is not None:
+                # 先只采集提示内容和弹窗位置，关闭统一交给 _lct_close_dialog
                 dialogs.extend(self._lct_dialog_texts(win, rect, before))
+                frame = self._lct_dialog_frame(win, rect, before)
                 before = self._lct_text_snapshot(win)
-                self._lct_click_rect(el, rect)
-                acted = True
+                logger.info("检测到结果提示: %s (%d,%d)", name, rect.left, rect.top)
                 break
-            if not acted and confirm_clicked is None:
+            if confirm_clicked is None:
                 el, rect = self._lct_find_in_viewport(win, "确认提交")
                 if el is not None:
                     self._lct_click_rect(el, rect)
                     confirm_clicked = "确认提交"
-                    acted = True
-            if acted:
-                idle = 0.0
-                continue
+                    idle = 0.0
+                    continue
             time.sleep(0.5)
             idle += 0.5
-            if idle >= 3.0 and (dialogs or confirm_clicked):
+            if idle >= 15.0:
                 break
-            if idle >= 8.0:
-                break
+
+        # 收尾：结果已拿到，别把提示框留在屏幕上
+        closed = self._lct_close_dialog(win, dialogs, frame)
+        if closed:
+            logger.info("已关闭结果提示: %s", " / ".join(closed))
 
         unique = []
         for t in dialogs:
