@@ -146,43 +146,44 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         """页面结构变化后让控件树缓存失效。"""
         self._lct_tree_cache = None
 
-    def _lct_nodes(self, win):
-        """遍历一次 UIA 树并缓存每个节点的 element_info/rectangle。
+    def _lct_elements(self, win, control_types):
+        """按控件类型向 UIA 查询可见元素（每种类型一次 FindAll），并缓存。
 
-        Chromium webview 的 UIA 节点每次访问都是一次 COM 往返，逐次查找非常慢；
-        这里每个节点只取一次，后续查找全部在本地列表上过滤。
+        逐节点遍历 Chromium webview 的 UIA 树非常慢（页面文本节点极多），
+        按类型查询由 UIA 侧过滤，速度快一个数量级。
         """
+        key = (id(win), tuple(control_types))
         cache = self._lct_tree_cache
-        if cache is not None and cache[0] is win:
+        if cache is not None and cache[0] == key:
             return cache[1]
 
-        nodes = []
-        stack = [(win, 0)]
-        while stack:
-            el, depth = stack.pop()
+        result = []
+        for ct in control_types:
             try:
-                info = el.element_info
+                els = win.descendants(control_type=ct)
             except Exception:
-                continue
-            try:
-                rect = el.rectangle()
-            except Exception:
-                rect = None
-            nodes.append((depth, el, info, rect))
-            if depth >= self._LCT_TREE_MAX_DEPTH:
-                continue
-            try:
-                children = el.children()
-            except Exception:
-                children = []
-            for c in children:
-                stack.append((c, depth + 1))
+                els = []
+            for el in els:
+                try:
+                    info = el.element_info
+                except Exception:
+                    continue
+                try:
+                    rect = el.rectangle()
+                except Exception:
+                    rect = None
+                result.append((0, el, info, rect))
 
-        self._lct_tree_cache = (win, nodes)
-        return nodes
+        self._lct_tree_cache = (key, result)
+        return result
+
+    def _lct_nodes(self, win):
+        """诊断用：菜单类元素。"""
+        return self._lct_elements(win, ("ListItem", "MenuItem", "TabItem"))
 
     def _lct_find(self, win, name=None, control_type=None, predicate=None):
-        for _, el, info, rect in self._lct_nodes(win):
+        types = (control_type,) if control_type else ("Edit", "Button", "Text", "ListItem", "TabItem")
+        for _, el, info, rect in self._lct_elements(win, types):
             if name is not None and info.name != name:
                 continue
             if control_type and info.control_type != control_type:
@@ -193,8 +194,9 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         return None, None, None
 
     def _lct_find_all(self, win, name=None, control_type=None, predicate=None):
+        types = (control_type,) if control_type else ("Edit", "Button", "Text", "ListItem", "TabItem")
         res = []
-        for _, el, info, rect in self._lct_nodes(win):
+        for _, el, info, rect in self._lct_elements(win, types):
             if name is not None and info.name != name:
                 continue
             if control_type and info.control_type != control_type:
@@ -222,7 +224,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
     def _lct_nav_candidates(self, win, name, allow_contains=True):
         """按优先级给出菜单候选项：精确名 → 子节点名 → 名称包含。"""
         exact, child, contains = [], [], []
-        for depth, el, info, rect in self._lct_nodes(win):
+        for depth, el, info, rect in self._lct_elements(win, ("ListItem", "MenuItem", "TabItem", "Text", "Button")):
             if info.control_type not in ("ListItem", "MenuItem", "TabItem", "Text", "Button"):
                 continue
             n = info.name or ""
@@ -268,7 +270,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
 
     def _lct_find_edit_by_label(self, win, label, exact=True, occurrence=0):
         """按标签定位同一行右侧的输入框：只遍历节点列表一次。"""
-        nodes = self._lct_nodes(win)
+        nodes = self._lct_elements(win, ("Text", "Edit"))
         labels = []
         for depth, el, info, rect in nodes:
             if info.control_type != "Text":
@@ -328,10 +330,9 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
                 return ""
 
     def _lct_find_code_edit(self, win):
-        """证券代码输入框：占位名在不同版本/状态下不同，多候选 + 标签兜底。"""
-        for name in ("请输入证券代码或拼音代码", "证券代码", "代码", "证券代码/拼音"):
-            el, _, _ = self._lct_find(win, name=name, control_type="Edit")
-            if el is not None:
+        """证券代码输入框：占位名在不同版本/状态下不同，按名称包含 + 标签兜底。"""
+        for depth, el, info, rect in self._lct_elements(win, ("Edit",)):
+            if "证券代码" in (info.name or ""):
                 return el
         el, _, _ = self._lct_find_edit_by_label(win, "证券代码", exact=False)
         return el
@@ -350,7 +351,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
     def _lct_snapshot_names(self, win):
         """诊断用：列出当前可见的输入框与主要元素名称。"""
         edits, texts = [], []
-        for depth, el, info, rect in self._lct_nodes(win):
+        for depth, el, info, rect in self._lct_elements(win, ("Edit", "Text", "Button", "ListItem", "TabItem")):
             if not self._lct_visible(rect):
                 continue
             n = (info.name or "").strip()
@@ -362,21 +363,39 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
                 texts.append(n)
         return edits[:20], texts[:30]
 
-    def _lct_set_field(self, win, label, value, exact=True):
-        """定位并填写一个输入框；填完立即失效缓存（webview 可能因输入重渲染）。"""
+    def _lct_lookup_edit(self, win, label, exact=True):
         el, _, _ = self._lct_find_edit_by_label(win, label, exact=exact)
+        return el
+
+    def _lct_set_field(self, win, label, value, exact=True):
+        """定位并填写一个输入框。
+
+        优先复用缓存；找不到时刷新一次重试。填写本身通常不改变控件结构，
+        因此成功后不再清缓存，避免每个字段都重扫整页文本。
+        """
+        el = self._lct_lookup_edit(win, label, exact)
+        if el is None:
+            self._lct_invalidate()
+            el = self._lct_lookup_edit(win, label, exact)
         if el is None:
             return False
-        el.click_input()
+        try:
+            el.click_input()
+        except Exception:
+            # 句柄可能已过期：刷新后重试一次
+            self._lct_invalidate()
+            el = self._lct_lookup_edit(win, label, exact)
+            if el is None:
+                return False
+            el.click_input()
         time.sleep(0.1)
         self._lct_set_edit_value(el, str(value))
         time.sleep(0.1)
-        self._lct_invalidate()
         return True
 
     def _lct_click_text(self, win, name, exact=True, visible_only=True):
         items = []
-        for depth, el, info, rect in self._lct_nodes(win):
+        for depth, el, info, rect in self._lct_elements(win, ("Text",)):
             if info.control_type != "Text":
                 continue
             n = info.name or ""
@@ -397,7 +416,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
     def _lct_select_price(self, win, row_label, target_name):
         """选择买入/卖出价格类型（左侧下拉），如“即时现价”。"""
         lr = None
-        for depth, el, info, rect in self._lct_nodes(win):
+        for depth, el, info, rect in self._lct_elements(win, ("Text",)):
             if info.control_type != "Text" or info.name != row_label:
                 continue
             if not self._lct_visible(rect):
@@ -409,7 +428,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
             return False
 
         current = None
-        for depth, el, info, rect in self._lct_nodes(win):
+        for depth, el, info, rect in self._lct_elements(win, ("Text", "ListItem")):
             if info.control_type != "Text":
                 continue
             name = info.name or ""
@@ -436,7 +455,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         self._lct_invalidate()
 
         candidates = []
-        for depth, el, info, rect in self._lct_nodes(win):
+        for depth, el, info, rect in self._lct_elements(win, ("Text", "ListItem")):
             if info.control_type not in ("Text", "ListItem"):
                 continue
             if (info.name or "") != target_name:
@@ -472,7 +491,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
     def _lct_wait_code_ready(self, win, timeout=6):
         deadline = time.time() + timeout
         while True:
-            for depth, el, info, rect in self._lct_nodes(win):
+            for depth, el, info, rect in self._lct_elements(win, ("Edit",)):
                 if info.control_type != "Edit":
                     continue
                 if not self._lct_visible(rect):
@@ -706,7 +725,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
 
     def _lct_read_result_text(self, win):
         texts = []
-        for depth, el, info, rect in self._lct_nodes(win):
+        for depth, el, info, rect in self._lct_elements(win, ("Text", "Static")):
             if info.control_type not in ("Text", "Static"):
                 continue
             name = (info.name or "").strip()
