@@ -219,7 +219,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
             time.sleep(interval)
             self._lct_invalidate()
 
-    def _lct_nav_candidates(self, win, name):
+    def _lct_nav_candidates(self, win, name, allow_contains=True):
         """按优先级给出菜单候选项：精确名 → 子节点名 → 名称包含。"""
         exact, child, contains = [], [], []
         for depth, el, info, rect in self._lct_nodes(win):
@@ -237,16 +237,16 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
                             break
                 except Exception:
                     pass
-                if name in n:
+                if allow_contains and name in n:
                     contains.append((2, depth, el))
-            elif name in n:
+            elif allow_contains and name in n:
                 contains.append((3, depth, el))
         return exact + child + contains
 
-    def _lct_click_nav(self, win, name, timeout=4.0):
+    def _lct_click_nav(self, win, name, timeout=4.0, allow_contains=True):
         deadline = time.time() + timeout
         while True:
-            candidates = self._lct_nav_candidates(win, name)
+            candidates = self._lct_nav_candidates(win, name, allow_contains=allow_contains)
             if candidates:
                 candidates.sort(key=lambda x: (x[0], x[1]))
                 el = candidates[0][2]
@@ -326,6 +326,41 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
                 return el.window_text()
             except Exception:
                 return ""
+
+    def _lct_find_code_edit(self, win):
+        """证券代码输入框：占位名在不同版本/状态下不同，多候选 + 标签兜底。"""
+        for name in ("请输入证券代码或拼音代码", "证券代码", "代码", "证券代码/拼音"):
+            el, _, _ = self._lct_find(win, name=name, control_type="Edit")
+            if el is not None:
+                return el
+        el, _, _ = self._lct_find_edit_by_label(win, "证券代码", exact=False)
+        return el
+
+    def _lct_wait_code_edit(self, win, timeout=8):
+        deadline = time.time() + timeout
+        while True:
+            el = self._lct_find_code_edit(win)
+            if el is not None:
+                return el
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.3)
+            self._lct_invalidate()
+
+    def _lct_snapshot_names(self, win):
+        """诊断用：列出当前可见的输入框与主要元素名称。"""
+        edits, texts = [], []
+        for depth, el, info, rect in self._lct_nodes(win):
+            if not self._lct_visible(rect):
+                continue
+            n = (info.name or "").strip()
+            if not n:
+                continue
+            if info.control_type == "Edit":
+                edits.append(n)
+            elif info.control_type in ("Text", "Button", "ListItem", "TabItem"):
+                texts.append(n)
+        return edits[:20], texts[:30]
 
     def _lct_set_field(self, win, label, value, exact=True):
         """定位并填写一个输入框；填完立即失效缓存（webview 可能因输入重渲染）。"""
@@ -501,6 +536,7 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         for name in ("条件单买入", "条件单交易", "条件单"):
             if self._lct_click_nav(win, name, timeout=2.5):
                 navigated = True
+                logger.info("点击条件单入口: %s (%.1fs)", name, time.time() - started)
                 break
         if not navigated:
             items = []
@@ -512,10 +548,22 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
             raise RuntimeError("未找到条件单入口（当前可见菜单：{}）".format(" / ".join(items[:20])))
 
         win = self._lct_ensure_top(win)
+        logger.info("已滚动到页面顶部 (%.1fs)", time.time() - started)
 
-        code_el, _, _ = self._lct_pick(win, "请输入证券代码或拼音代码", "Edit", timeout=5)
+        code_el = self._lct_wait_code_edit(win, timeout=3)
         if code_el is None:
-            raise RuntimeError("未找到证券代码输入框")
+            # 有的版本是“条件单”首页再点“买入”子入口
+            for sub in ("条件单买入", "买入"):
+                if self._lct_click_nav(win, sub, timeout=1.5, allow_contains=False):
+                    logger.info("点击二级入口: %s (%.1fs)", sub, time.time() - started)
+                    code_el = self._lct_wait_code_edit(win, timeout=6)
+                    if code_el is not None:
+                        break
+        if code_el is None:
+            edits, texts = self._lct_snapshot_names(win)
+            raise RuntimeError("未找到证券代码输入框（输入框：{}；可见元素：{}）".format(
+                " / ".join(edits), " / ".join(texts)))
+        logger.info("已定位证券代码输入框 (%.1fs)", time.time() - started)
         code_el.click_input()
         time.sleep(0.1)
         self._lct_set_edit_value(code_el, security)
