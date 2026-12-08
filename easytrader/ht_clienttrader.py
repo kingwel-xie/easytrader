@@ -138,6 +138,9 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
                 win.click_input(coords=(400, 400))
             except Exception:
                 pass
+        # 窗口可能刚从最小化恢复，给渲染留一点时间
+        time.sleep(0.3)
+        self._lct_invalidate()
 
     def _lct_invalidate(self):
         """页面结构变化后让控件树缓存失效。"""
@@ -216,41 +219,52 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
             time.sleep(interval)
             self._lct_invalidate()
 
-    def _lct_click_nav(self, win, name):
-        candidates = []
+    def _lct_nav_candidates(self, win, name):
+        """按优先级给出菜单候选项：精确名 → 子节点名 → 名称包含。"""
+        exact, child, contains = [], [], []
         for depth, el, info, rect in self._lct_nodes(win):
-            if info.control_type not in ("ListItem", "MenuItem", "TabItem"):
+            if info.control_type not in ("ListItem", "MenuItem", "TabItem", "Text", "Button"):
                 continue
-            if info.name == name:
-                candidates.append((0, depth, el))
-                continue
-            try:
-                for c in el.children():
-                    if c.element_info.name == name:
-                        candidates.append((1, depth, el))
-                        break
-            except Exception:
-                pass
-        if candidates:
-            candidates.sort()
-            candidates[0][2].click_input()
-            time.sleep(0.6)
-            self._lct_invalidate()
-            return True
-        for depth, el, info, rect in self._lct_nodes(win):
-            if info.name != name:
-                continue
-            try:
-                el.click_input()
-            except Exception:
-                try:
-                    el.invoke()
-                except Exception:
+            n = info.name or ""
+            if info.control_type in ("ListItem", "MenuItem", "TabItem"):
+                if n == name:
+                    exact.append((0, depth, el))
                     continue
-            time.sleep(0.6)
+                try:
+                    for c in el.children():
+                        if c.element_info.name == name:
+                            child.append((1, depth, el))
+                            break
+                except Exception:
+                    pass
+                if name in n:
+                    contains.append((2, depth, el))
+            elif name in n:
+                contains.append((3, depth, el))
+        return exact + child + contains
+
+    def _lct_click_nav(self, win, name, timeout=4.0):
+        deadline = time.time() + timeout
+        while True:
+            candidates = self._lct_nav_candidates(win, name)
+            if candidates:
+                candidates.sort(key=lambda x: (x[0], x[1]))
+                el = candidates[0][2]
+                try:
+                    el.click_input()
+                except Exception:
+                    try:
+                        el.invoke()
+                    except Exception:
+                        pass
+                else:
+                    time.sleep(0.6)
+                    self._lct_invalidate()
+                    return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.3)
             self._lct_invalidate()
-            return True
-        return False
 
     def _lct_find_edit_by_label(self, win, label, exact=True, occurrence=0):
         """按标签定位同一行右侧的输入框：只遍历节点列表一次。"""
@@ -483,9 +497,19 @@ class HTClientTrader(clienttrader.BaseLoginClientTrader):
         _, win = self._lct_window(timeout=10)
         self._lct_focus(win)
 
+        navigated = False
         for name in ("条件单买入", "条件单交易", "条件单"):
-            if not self._lct_click_nav(win, name):
-                raise RuntimeError("未找到条件单入口：{}".format(name))
+            if self._lct_click_nav(win, name, timeout=2.5):
+                navigated = True
+                break
+        if not navigated:
+            items = []
+            for depth, el, info, rect in self._lct_nodes(win):
+                if info.control_type in ("ListItem", "MenuItem", "TabItem"):
+                    n = (info.name or "").strip()
+                    if n:
+                        items.append(n)
+            raise RuntimeError("未找到条件单入口（当前可见菜单：{}）".format(" / ".join(items[:20])))
 
         win = self._lct_ensure_top(win)
 
